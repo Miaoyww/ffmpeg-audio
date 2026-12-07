@@ -17,7 +17,6 @@ use std::{
 
 use futures_util::TryStreamExt;
 use reqwest::{
-    Client,
     StatusCode,
     header,
 };
@@ -60,6 +59,9 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(120);
 const MAX_RECONNECT_TOTAL_DELAY: Duration = Duration::from_secs(256);
 
 const USER_AGENT: &str = "Lavf/62.12.101";
+
+mod request;
+use request::RequestOptions;
 
 type AsyncReader = Pin<Box<dyn AsyncRead + Send + Sync + 'static>>;
 
@@ -139,9 +141,7 @@ pub struct HttpAudioSource {
     /// The URL of the target audio stream.
     url: String,
 
-    /// An internally reused HTTP client instance, managing the connection pool and timeout
-    /// configuration.
-    client: Client,
+    requests: RequestOptions,
 
     /// The total size (in bytes) of the audio file, determined via server probing.
     content_length: u64,
@@ -219,22 +219,37 @@ impl HttpAudioSource {
     /// * The total stream length cannot be determined.
     /// * A transport or connection error occurs during the initial network probe.
     pub fn new_with_cancel_handle(url: &str, handle: impl Into<HttpCancelHandle>) -> Result<Self> {
+        Self::new_with_request_options(url, handle, &[], || true)
+    }
+
+    /// Opens an HTTP audio source with optional custom request headers.
+    ///
+    /// The source owns `Range` and other transport headers. Custom headers apply to the target
+    /// and its same-origin redirects; no custom headers follow a cross-origin redirect. The
+    /// guard runs before each network request, including redirects, seeks, and reconnects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid headers, a rejected guard (status 410), cancellation,
+    /// or an unsuccessful HTTP Range probe.
+    pub fn new_with_request_options(
+        url: &str,
+        handle: impl Into<HttpCancelHandle>,
+        headers: &[(String, String)],
+        allow_request: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
         let handle = handle.into();
+        let requests = RequestOptions::new(headers, allow_request)?;
         let rt = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| HttpError::Transport(e.to_string()))?;
 
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
-
         let active_token = handle.token();
         let (content_length, stream_end, body_reader) = rt.block_on(async {
             tokio::select! {
-                res = Self::probe_stream(&client, url) => res,
+                res = Self::probe_stream(&requests, url) => res,
 
                 () = active_token.cancelled() => {
                     Err(HttpError::Cancelled.into())
@@ -244,7 +259,7 @@ impl HttpAudioSource {
 
         Ok(Self {
             url: url.to_string(),
-            client,
+            requests,
             content_length,
             current_pos: 0,
             body_reader: Some(body_reader),
@@ -269,14 +284,10 @@ impl HttpAudioSource {
         self.active_token.clone()
     }
 
-    async fn probe_stream(client: &Client, url: &str) -> Result<(u64, u64, AsyncReader)> {
-        let response = client
-            .get(url)
-            .header(header::USER_AGENT, USER_AGENT)
-            .header(header::RANGE, "bytes=0-")
-            .send()
+    async fn probe_stream(requests: &RequestOptions, url: &str) -> Result<(u64, u64, AsyncReader)> {
+        let response = tokio::time::timeout(RECV_TIMEOUT, requests.get_range(url, 0))
             .await
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
+            .map_err(|_| HttpError::Transport("HTTP probe timeout".into()))??;
 
         if response.status() != StatusCode::PARTIAL_CONTENT {
             return Err(if response.status() == StatusCode::OK {
@@ -292,7 +303,7 @@ impl HttpAudioSource {
         #[cfg(feature = "tracing")]
         tracing::info!("Probing successful. Stream length: {content_length} bytes.");
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = response.bytes_stream().map_err(|error| io::Error::other(error.without_url()));
         let reader: AsyncReader = Box::pin(StreamReader::new(stream));
 
         Ok((content_length, content_range.end + 1, reader))
@@ -356,14 +367,7 @@ impl HttpAudioSource {
     }
 
     async fn execute_seek_request(&self, target_pos: u64) -> FetchAction {
-        let range_header = format!("bytes={target_pos}-");
-        let result = self
-            .client
-            .get(&self.url)
-            .header(header::USER_AGENT, USER_AGENT)
-            .header(header::RANGE, range_header)
-            .send()
-            .await;
+        let result = self.requests.get_range(&self.url, target_pos).await;
 
         match result {
             Ok(resp) => {
@@ -380,7 +384,7 @@ impl HttpAudioSource {
                             Err(error) => return FetchAction::Fatal(error),
                         };
 
-                        let stream = resp.bytes_stream().map_err(io::Error::other);
+                        let stream = resp.bytes_stream().map_err(|error| io::Error::other(error.without_url()));
                         let reader: AsyncReader = Box::pin(StreamReader::new(stream));
 
                         FetchAction::Success(reader, content_range.end + 1)
@@ -418,6 +422,7 @@ impl HttpAudioSource {
                 }
             }
 
+            Err(error @ HttpError::Status(410)) => FetchAction::Fatal(error),
             #[allow(unused_variables)]
             Err(e) => {
                 #[cfg(feature = "tracing")]
@@ -429,15 +434,7 @@ impl HttpAudioSource {
     }
 
     async fn execute_reconnect_request(&self, target_pos: u64) -> Result<(AsyncReader, u64)> {
-        let range_header = format!("bytes={target_pos}-");
-        let response = self
-            .client
-            .get(&self.url)
-            .header(header::USER_AGENT, USER_AGENT)
-            .header(header::RANGE, range_header)
-            .send()
-            .await
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
+        let response = self.requests.get_range(&self.url, target_pos).await?;
 
         if response.status() != StatusCode::PARTIAL_CONTENT {
             return Err(if response.status() == StatusCode::OK {
@@ -453,7 +450,7 @@ impl HttpAudioSource {
             Some(self.content_length),
         )?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = response.bytes_stream().map_err(|error| io::Error::other(error.without_url()));
         let reader: AsyncReader = Box::pin(StreamReader::new(stream));
 
         Ok((reader, content_range.end + 1))
@@ -911,7 +908,7 @@ mod tests {
         let cancel_handle = HttpCancelHandle::new();
         let mut source = HttpAudioSource {
             url: "http://localhost/dummy.mp3".to_string(),
-            client: Client::new(),
+            requests: RequestOptions::new(&[], || true).unwrap(),
             content_length: 1024,
             current_pos: 0,
             body_reader: None,
